@@ -76,7 +76,7 @@ cargo build --release
 
 ## 许可证
 
-本项目基于 MIT 许可证开源。详情请参阅 [LICENSE](LICENSE) 文件。
+本项目基于 [MIT + No Capture License (MITNC-1.1)](LICENSE) 协议发布。详情请参阅 [LICENSE](LICENSE) 文件。
 
 ---
 
@@ -156,4 +156,4 @@ Deep gratitude to the developers of **CatShare** for their initial research into
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+This project is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE). See [LICENSE](LICENSE) for details.
