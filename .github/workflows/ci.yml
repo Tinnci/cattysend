@@ -16,24 +16,16 @@ concurrency:
 
 jobs:
   rust:
-    name: Check and test workspace
+    name: Check and test core workspace
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libdbus-1-dev \
-            pkg-config \
-            protobuf-compiler \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libssl-dev
+          sudo apt-get install -y             libdbus-1-dev             pkg-config             protobuf-compiler             libssl-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -41,8 +33,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Check workspace
-        run: cargo check --workspace --all-targets --locked
+      - name: Check core workspace
+        # cattysend-gui is excluded until dioxus 0.6 / ashpd 0.8.1 is upgraded for Rust #148922.
+        run: cargo check --workspace --exclude cattysend-gui --all-targets --locked
 
       - name: Run library unit tests
-        run: cargo test --workspace --lib --locked
+        run: cargo test --workspace --exclude cattysend-gui --lib --locked
