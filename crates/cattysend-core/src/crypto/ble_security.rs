@@ -130,8 +130,10 @@ impl BleSecurity {
         // 返回 32 字节的原始 ECDH 共享密钥
         let raw_secret = shared_secret.raw_secret_bytes();
 
-        let mut key = [0u8; 32];
-        key.copy_from_slice(raw_secret.as_slice());
+        let key: [u8; 32] = raw_secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid ECDH shared secret length"))?;
 
         debug!("ECDH key agreement completed, derived 32-byte session key");
 
@@ -340,8 +342,10 @@ impl BleSecurityPersistent {
         // 直接使用原始共享密钥
         let raw_secret = shared_secret.raw_secret_bytes();
 
-        let mut key = [0u8; 32];
-        key.copy_from_slice(raw_secret.as_slice());
+        let key: [u8; 32] = raw_secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid ECDH shared secret length"))?;
 
         debug!("ECDH key agreement completed (persistent), derived 32-byte session key");
 
