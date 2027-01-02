@@ -55,6 +55,7 @@
 pub mod ble;
 pub mod config;
 pub mod crypto;
+pub mod identity;
 pub mod logging;
 pub mod transfer;
 pub mod wifi;
@@ -62,6 +63,9 @@ pub mod workflow;
 
 // Config re-exports
 pub use config::{AppSettings, BrandId};
+
+// Identity re-exports
+pub use identity::DeviceIdentity;
 
 // Logging re-exports
 pub use logging::{LogEntry, LogLevel};

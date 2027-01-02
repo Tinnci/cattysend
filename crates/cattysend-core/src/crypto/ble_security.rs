@@ -292,7 +292,11 @@ pub struct BleSecurityPersistent {
 impl BleSecurityPersistent {
     /// 生成新的持久化 ECDH 密钥对
     pub fn new() -> anyhow::Result<Self> {
-        let secret_key = p256::SecretKey::random(&mut OsRng);
+        Self::from_secret_key(p256::SecretKey::random(&mut OsRng))
+    }
+
+    /// 用已存在的私钥构造（用于加载持久化身份）
+    pub fn from_secret_key(secret_key: p256::SecretKey) -> anyhow::Result<Self> {
         let public_key = secret_key.public_key();
 
         // 使用 X.509 SPKI DER 格式编码公钥
@@ -310,6 +314,20 @@ impl BleSecurityPersistent {
             secret_key,
             public_key_b64,
         })
+    }
+
+    /// 从持久化设备身份加载密钥对（首次调用时生成并落盘）
+    ///
+    /// 同一台机器上多次启动/多次进入收发模式都会得到同一把公钥，
+    /// 对端因此能稳定地把本机识别为同一台已配对设备。
+    pub fn load_or_create() -> anyhow::Result<Self> {
+        let identity = crate::identity::DeviceIdentity::load_or_create()?;
+        Self::from_identity(&identity)
+    }
+
+    /// 从给定的持久化身份构造
+    pub fn from_identity(identity: &crate::identity::DeviceIdentity) -> anyhow::Result<Self> {
+        Self::from_secret_key(identity.secret_key()?)
     }
 
     /// 获取 Base64 编码的公钥

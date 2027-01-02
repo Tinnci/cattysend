@@ -8,6 +8,7 @@
 
 use crate::ble::GattServer;
 use crate::crypto::BleSecurityPersistent;
+use crate::identity::DeviceIdentity;
 use crate::transfer::{ReceiverCallback, ReceiverClient, SendRequest};
 use crate::wifi::WiFiP2pReceiver;
 use std::path::PathBuf;
@@ -71,13 +72,20 @@ impl Default for ReceiveOptions {
 /// 接收端工作流
 pub struct Receiver {
     options: ReceiveOptions,
+    /// 持久化设备身份（固定 sender id + ECDH 密钥）
+    identity: DeviceIdentity,
     security: Arc<BleSecurityPersistent>,
 }
 
 impl Receiver {
     pub fn new(options: ReceiveOptions) -> anyhow::Result<Self> {
-        let security = Arc::new(BleSecurityPersistent::new()?);
-        Ok(Self { options, security })
+        let identity = DeviceIdentity::load_or_create()?;
+        let security = Arc::new(BleSecurityPersistent::from_identity(&identity)?);
+        Ok(Self {
+            options,
+            identity,
+            security,
+        })
     }
 
     /// 开始接收模式
@@ -96,6 +104,7 @@ impl Receiver {
             self.options.device_name.clone(),
             self.security.get_public_key().to_string(),
         )?
+        .with_sender_id(self.identity.sender_id_bytes()?)
         .with_security(self.security.clone())
         .with_brand(self.options.brand_id)
         .with_5ghz_support(self.options.supports_5ghz);

@@ -126,6 +126,15 @@ impl GattServer {
         Ok(server)
     }
 
+    /// 设置固定的 sender ID（2 字节），用于让对端把本机识别为同一设备
+    ///
+    /// 默认构造时会随机生成，只适合一次性会话；正式路径应由持久化身份传入。
+    pub fn with_sender_id(mut self, random_data: [u8; 2]) -> Self {
+        self.random_data = random_data;
+        self.sender_id = sender_id_from_random_data(&random_data);
+        self
+    }
+
     /// 设置安全上下文，用于自动解密 P2P 信息
     pub fn with_security(mut self, security: Arc<BleSecurityPersistent>) -> Self {
         self.security = Some(security);

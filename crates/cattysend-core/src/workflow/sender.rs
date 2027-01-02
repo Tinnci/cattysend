@@ -8,6 +8,7 @@
 
 use crate::ble::{BleClient, DiscoveredDevice};
 use crate::crypto::BleSecurityPersistent;
+use crate::identity::DeviceIdentity;
 use crate::transfer::{FileEntry, TransferServer, TransferTask};
 use crate::wifi::{P2pConfig, WiFiP2pSender};
 use std::path::PathBuf;
@@ -52,6 +53,8 @@ impl Default for SendOptions {
 pub struct Sender {
     options: SendOptions,
     wifi_sender: WiFiP2pSender,
+    /// 持久化设备身份（固定 sender id + ECDH 密钥）
+    identity: DeviceIdentity,
     security: Arc<BleSecurityPersistent>,
 }
 
@@ -63,11 +66,13 @@ impl Sender {
             ..Default::default()
         });
 
-        let security = Arc::new(BleSecurityPersistent::new()?);
+        let identity = DeviceIdentity::load_or_create()?;
+        let security = Arc::new(BleSecurityPersistent::from_identity(&identity)?);
 
         Ok(Self {
             options,
             wifi_sender,
+            identity,
             security,
         })
     }
@@ -110,9 +115,9 @@ impl Sender {
 
         callback.on_status("创建 WiFi 热点...");
 
-        // 创建传输任务
+        // 创建传输任务（sender_id 使用持久化身份，保持对端可识别）
         let task_id = uuid::Uuid::new_v4().to_string();
-        let sender_id = format!("{:04x}", rand::random::<u16>());
+        let sender_id = self.identity.sender_id.clone();
 
         let task = TransferTask {
             task_id: task_id.clone(),

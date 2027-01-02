@@ -21,8 +21,8 @@ use tonic::{Request, Response, Status};
 pub async fn run_service() -> Result<()> {
     tracing::info!("核心服务初始化...");
 
-    // 生成加密密钥对（持久化，在服务生命周期内保持一致）
-    let security = Arc::new(BleSecurityPersistent::new()?);
+    // 加载持久化设备身份（首次运行生成，之后复用，保证对端看到的设备身份稳定）
+    let security = Arc::new(BleSecurityPersistent::load_or_create()?);
 
     let socket_path = socket_path();
     // 确保旧 socket 被清理
