@@ -209,7 +209,7 @@ pub fn App() -> Element {
 
                 let handle = spawn(async move {
                     let options = SendOptions {
-                        wifi_interface: "wlan0".to_string(),
+                        wifi_interface: current_settings.wifi_interface.clone(),
                         use_5ghz: current_settings.supports_5ghz,
                         sender_name: current_settings.device_name.clone(),
                     };
@@ -322,9 +322,11 @@ pub fn App() -> Element {
             let handle = spawn(async move {
                 let options = ReceiveOptions {
                     device_name: current_settings.device_name.clone(),
+                    wifi_interface: current_settings.wifi_interface.clone(),
+                    output_dir: current_settings.download_dir.clone(),
+                    auto_accept: current_settings.auto_accept,
                     brand_id: current_settings.brand_id,
                     supports_5ghz: current_settings.supports_5ghz,
-                    ..Default::default()
                 };
 
                 match Receiver::new(options) {
