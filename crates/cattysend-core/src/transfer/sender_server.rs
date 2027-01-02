@@ -16,21 +16,24 @@ use log::{debug, error, info, warn};
 use crate::transfer::protocol::WsMessage;
 use axum::{
     Router,
+    body::{Body, Bytes},
     extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::io::Write;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::io::ReaderStream;
 
 #[derive(Deserialize)]
 pub struct DownloadQuery {
@@ -288,7 +291,7 @@ async fn handle_websocket_connection(
 async fn download_handler(
     Query(query): Query<DownloadQuery>,
     State(state): State<Arc<Mutex<TransferServerState>>>,
-) -> impl IntoResponse {
+) -> Response {
     let task = {
         let s = state.lock().await;
         if s.task.task_id != query.task_id {
@@ -299,14 +302,41 @@ async fn download_handler(
 
     info!("Download request for task_id={}", task.task_id);
 
-    // 创建 ZIP 文件
-    match create_zip_response(&task.files).await {
-        Ok(data) => {
-            let headers = [
-                ("Content-Type", "application/zip"),
-                ("Content-Disposition", "attachment; filename=\"files.zip\""),
-            ];
-            (headers, data).into_response()
+    // 在磁盘上生成 ZIP 临时文件（流式写入，不把整个文件读进内存）
+    match build_zip_file(task.files.clone()).await {
+        Ok(path) => {
+            let file = match File::open(&path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    error!("Failed to open ZIP temp file: {}", e);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to create ZIP")
+                        .into_response();
+                }
+            };
+            let len = match file.metadata().await {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    error!("Failed to stat ZIP temp file: {}", e);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to create ZIP")
+                        .into_response();
+                }
+            };
+
+            let stream = TempFileStream::new(file, path);
+            let mut response = Response::new(Body::from_stream(stream));
+            let headers = response.headers_mut();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip"),
+            );
+            headers.insert(
+                axum::http::header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"files.zip\""),
+            );
+            headers.insert(axum::http::header::CONTENT_LENGTH, HeaderValue::from(len));
+            response
         }
         Err(e) => {
             error!("Failed to create ZIP: {}", e);
@@ -315,26 +345,80 @@ async fn download_handler(
     }
 }
 
-async fn create_zip_response(files: &[FileEntry]) -> anyhow::Result<Vec<u8>> {
-    let mut buffer = Vec::new();
+/// 生成缓存目录下的临时文件路径。
+///
+/// 注意：不使用 `/tmp`，因为部分系统 `/tmp` 是 tmpfs（内存文件系统），
+/// 大文件写到那里仍然会占用内存。
+fn temp_zip_path(prefix: &str) -> anyhow::Result<PathBuf> {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cattysend");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{}-{}.zip", prefix, uuid::Uuid::new_v4())))
+}
 
-    {
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+/// 流式打包 ZIP 到磁盘临时文件（常量内存占用）
+async fn build_zip_file(files: Vec<FileEntry>) -> anyhow::Result<PathBuf> {
+    let path = temp_zip_path("outgoing")?;
+    let path_for_task = path.clone();
 
-        for (i, file) in files.iter().enumerate() {
-            let entry_name = format!("{}/{}", i, file.name);
-            zip.start_file(&entry_name, options)?;
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let result = (|| -> anyhow::Result<()> {
+            let file = std::fs::File::create(&path_for_task)?;
+            let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
 
-            let mut f = File::open(&file.path).await?;
-            let mut contents = Vec::new();
-            f.read_to_end(&mut contents).await?;
-            zip.write_all(&contents)?;
+            for (i, f) in files.iter().enumerate() {
+                let entry_name = format!("{}/{}", i, f.name);
+                zip.start_file(&entry_name, options)?;
+
+                let mut src = std::fs::File::open(&f.path)?;
+                std::io::copy(&mut src, &mut zip)?;
+            }
+
+            let mut writer = zip.finish()?;
+            writer.flush()?;
+            Ok(())
+        })();
+
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&path_for_task);
+            return Err(e);
         }
+        Ok(())
+    })
+    .await??;
 
-        zip.finish()?;
+    Ok(path)
+}
+
+/// 发送完毕后自动删除临时 ZIP 文件的流
+struct TempFileStream {
+    inner: ReaderStream<File>,
+    path: PathBuf,
+}
+
+impl TempFileStream {
+    fn new(file: File, path: PathBuf) -> Self {
+        Self {
+            inner: ReaderStream::new(file),
+            path,
+        }
     }
+}
 
-    Ok(buffer)
+impl futures_util::Stream for TempFileStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_next(cx)
+    }
+}
+
+impl Drop for TempFileStream {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
