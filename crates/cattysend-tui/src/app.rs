@@ -313,7 +313,7 @@ impl App {
         if let Some(device) = device {
             let task = tokio::spawn(async move {
                 let options = SendOptions {
-                    wifi_interface: "wlan0".to_string(), // TODO: Auto-detect or config
+                    wifi_interface: settings.wifi_interface.clone(),
                     use_5ghz: settings.supports_5ghz,
                     sender_name: settings.device_name.clone(),
                 };
@@ -503,7 +503,15 @@ impl App {
         self.add_log(LogLevel::Info, "进入接收模式，正在广播...".to_string());
 
         let tx = self.event_tx.clone();
-        let options = ReceiveOptions::default();
+        let s = self.settings.clone();
+        let options = ReceiveOptions {
+            device_name: s.device_name.clone(),
+            wifi_interface: s.wifi_interface.clone(),
+            output_dir: s.download_dir.clone(),
+            auto_accept: s.auto_accept,
+            brand_id: s.brand_id,
+            supports_5ghz: s.supports_5ghz,
+        };
 
         let handle = tokio::spawn(async move {
             match Receiver::new(options) {
