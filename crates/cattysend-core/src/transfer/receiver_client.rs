@@ -17,8 +17,8 @@ use log::{debug, error, info, warn};
 
 use crate::transfer::protocol::{SendRequest, WsMessage};
 use futures_util::{SinkExt, StreamExt};
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use tokio::fs::{File, create_dir_all};
 use tokio::io::AsyncWriteExt;
 use tokio_tungstenite::tungstenite::Message;
@@ -181,11 +181,36 @@ impl ReceiverClient {
             .danger_accept_invalid_certs(true)
             .build()?;
 
-        let response = client.get(&download_url).send().await?;
-        let zip_bytes = response.bytes().await?;
+        let mut response = client.get(&download_url).send().await?;
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!(
+                "Download failed: HTTP {}",
+                response.status()
+            ));
+        }
 
-        // 解压 ZIP
-        let files = self.extract_zip(&zip_bytes, callback, total_size).await?;
+        // 流式写入下载目录内的隐藏临时文件（不把整个 ZIP 读进内存）。
+        // 放在下载目录而非 /tmp 或 ~/.cache：/tmp 常是 tmpfs（会占内存），
+        // 放同一目录还能避免跨文件系统搬移，传输过程直接落在目标磁盘上。
+        let temp_path = temp_zip_path(&self.output_dir, "incoming");
+        let download_result: anyhow::Result<()> = async {
+            let mut file = File::create(&temp_path).await?;
+            while let Some(chunk) = response.chunk().await? {
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = download_result {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e);
+        }
+
+        // 从磁盘流式解压 ZIP，每个文件按块写入磁盘
+        let extract_result = self.extract_zip(&temp_path, callback, total_size).await;
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        let files = extract_result?;
 
         // 发送完成状态
         msg_id += 1;
@@ -199,44 +224,78 @@ impl ReceiverClient {
 
     async fn extract_zip<C: ReceiverCallback>(
         &self,
-        data: &[u8],
+        zip_path: &Path,
         callback: &C,
         total_size: u64,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        let cursor = std::io::Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)?;
+        let zip_path = zip_path.to_path_buf();
+        let output_dir = self.output_dir.clone();
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<u64>(64);
 
-        let mut received: u64 = 0;
-        let mut files = Vec::new();
+        let mut handle = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PathBuf>> {
+            let file = std::fs::File::open(&zip_path)?;
+            let mut archive = zip::ZipArchive::new(file)?;
 
-        for i in 0..archive.len() {
-            // 读取并写入 (先读到内存，释放 zip 文件句柄避免跨 await)
-            let (filename, buffer, is_dir) = {
-                let mut file = archive.by_index(i)?;
-                let is_dir = file.is_dir();
-                let name = file.name().to_string();
-                let filename = name.split('/').next_back().unwrap_or(&name).to_string();
-                let mut buffer = Vec::new();
-                if !is_dir {
-                    file.read_to_end(&mut buffer)?;
+            let mut received: u64 = 0;
+            let mut files = Vec::new();
+            let mut buf = vec![0u8; 256 * 1024];
+
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i)?;
+                if entry.is_dir() {
+                    continue;
                 }
-                (filename, buffer, is_dir)
-            };
 
-            if is_dir {
-                continue;
+                let name = entry.name().to_string();
+                let filename = name.split('/').next_back().unwrap_or(&name).to_string();
+                // 只取文件名部分，拒绝空名与 "." / ".."，避免路径穿越
+                if filename.is_empty() || filename == "." || filename == ".." {
+                    continue;
+                }
+
+                let output_path = output_dir.join(&filename);
+                let mut out = std::fs::File::create(&output_path)?;
+
+                loop {
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                    received += n as u64;
+                    // 接收端已关闭时忽略发送错误，避免阻塞解压
+                    let _ = progress_tx.try_send(received);
+                }
+                out.flush()?;
+                files.push(output_path);
             }
 
-            let output_path = self.output_dir.join(filename);
-            let mut output_file = File::create(&output_path).await?;
-            output_file.write_all(&buffer).await?;
+            Ok(files)
+        });
 
-            received += buffer.len() as u64;
-            callback.on_progress(received, total_size);
-
-            files.push(output_path);
+        loop {
+            tokio::select! {
+                res = &mut handle => {
+                    let files = res??;
+                    while let Ok(received) = progress_rx.try_recv() {
+                        callback.on_progress(received, total_size.max(received));
+                    }
+                    callback.on_progress(total_size, total_size.max(total_size));
+                    return Ok(files);
+                }
+                Some(received) = progress_rx.recv() => {
+                    callback.on_progress(received, total_size.max(received));
+                }
+            }
         }
-
-        Ok(files)
     }
+}
+
+/// 下载目录内的隐藏临时 ZIP 文件路径（传输完成后删除）
+fn temp_zip_path(dir: &Path, prefix: &str) -> PathBuf {
+    dir.join(format!(
+        ".cattysend-{}-{}.zip.part",
+        prefix,
+        uuid::Uuid::new_v4()
+    ))
 }
